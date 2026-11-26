@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Pick a dataset and run a project part without typing paths.
+
+  ./run                 menu: choose the part, then the dataset (fzf if installed)
+  ./run 1               choose a Part 1 dataset
+  ./run 1 0HZr          run Part 1 on the first dataset whose name contains "0HZr"
+  ./run 2 facade        run Part 2 on facade
+  ./run last            repeat the last run
+  ./run list [1|2]      print the datasets found
+  add -n anywhere       print the command instead of running it (e.g. to paste on the server)
+
+Datasets are found by their layout, so a new folder under a root shows up by itself:
+  Part 1: <d>/ref/templateimg.jpg + <d>/images/  (tennis, used as is)
+          or any folder of .jpg/.png frames      (prof sets: a workspace is built in runs/part1/,
+          reference = a sibling refimg/ image if there is one, else the first frame)
+  Part 2: <d>/intrinsics.json  (prof sets: converted once to the statement's layout in runs/part2/<name>/,
+          reference = first frame; main2.py is looked for in part2/ and then in part2/*/)
+"""
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+PROJ = Path(__file__).resolve().parent
+DATA = PROJ / "data"
+PROF = DATA / "prof_DATASETS"
+RUNS = PROJ / "runs"
+LAST = PROJ / ".run_last"
+IMG = {".jpg", ".jpeg", ".png"}
+
+# Folders searched for datasets (two levels deep). Add a line when you get a new collection.
+ROOTS = {
+    "1": [PROF / "PART1", PROF / "other", DATA / "part1", DATA / "tennis/TennisCourtDetector/tennis_sequences"],
+    "2": [PROF / "PART2", DATA / "part2"],
+}
+
+
+def natural(p):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", p.name)]
+
+
+def frames(d):
+    return sorted((f for f in d.iterdir() if f.suffix.lower() in IMG), key=natural)
+
+
+def is_dataset(part, d):
+    if d.name.startswith(".") or d.name == "refimg":
+        return False
+    if part == "2":
+        return (d / "intrinsics.json").is_file()
+    if (d / "ref/templateimg.jpg").is_file() and (d / "images").is_dir():
+        return True
+    return len(frames(d)) >= 2
+
+
+def find(part):
+    found = {}
+    for root in ROOTS[part]:
+        if not root.is_dir():
+            continue
+        for d in sorted(root.iterdir(), key=natural):
+            for c in [d] + (sorted(d.iterdir()) if d.is_dir() and not is_dataset(part, d) else []):
+                if c.is_dir() and is_dataset(part, c):
+                    found.setdefault(label(c), c)
+    return list(found.values())  # in ROOTS order: the prof's sets first, then the 498 tennis clips
+
+
+def label(d):
+    """Short unique name: 'agro/cam1_sub' for nested sets, else the folder name."""
+    return d.name if d.parent.name in {r.name for rs in ROOTS.values() for r in rs} else f"{d.parent.name}/{d.name}"
+
+
+def n_frames(part, d):
+    if part == "2":
+        d = d / "images_resized"
+    elif (d / "images").is_dir():
+        d = d / "images"
+    return len(frames(d)) if d.is_dir() else 0
+
+
+def output_dir(part, d):
+    if part == "2":
+        return RUNS / "part2" / d.name / "output"
+    if (d / "ref/templateimg.jpg").is_file():
+        return d / "output"
+    return RUNS / "part1" / label(d).replace("/", "-") / "output"
+
+
+def describe(part, d):
+    out = output_dir(part, d)
+    done = "done" if out.is_dir() and any(out.iterdir()) else ""
+    src = "tennis" if "tennis" in d.parts else "prof" if PROF in d.parents else "own"
+    return f"{label(d):<20} {src:<7}{n_frames(part, d):>4} frames  {done}"
+
+
+def workspace(d):
+    """Give a plain folder of frames the layout main1.py expects: ref/templateimg.jpg + images/<name>_NNNN.jpg."""
+    ws = RUNS / "part1" / label(d).replace("/", "-")
+    imgs = ws / "images"
+    src = frames(d)
+    if imgs.is_dir() and len(list(imgs.glob("*.jpg"))) == len(src):
+        return ws
+    (ws / "ref").mkdir(parents=True, exist_ok=True)
+    imgs.mkdir(exist_ok=True)
+    stem = label(d).replace("/", "-")
+    refs = frames(d.parent / "refimg") if (d.parent / "refimg").is_dir() else []
+    pairs = [(f, imgs / f"{stem}_{i:04d}.jpg") for i, f in enumerate(src)]
+    pairs.append((refs[0] if refs else src[0], ws / "ref/templateimg.jpg"))
+    for f, dst in pairs:
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        if f.suffix.lower() in {".jpg", ".jpeg"}:
+            dst.symlink_to(f)
+        else:
+            import cv2  # only needed to turn .png frames into the .jpg the statement asks for
+            cv2.imwrite(str(dst), cv2.imread(str(f)), [cv2.IMWRITE_JPEG_QUALITY, 95])
+    print(f"workspace {ws} ({len(src)} frames, reference {pairs[-1][0].name})")
+    return ws
+
+
+def command(part, d):
+    """The run command the course statement defines for each part."""
+    py = sys.executable
+    out = output_dir(part, d)
+    if part == "1":
+        ws = d if (d / "ref/templateimg.jpg").is_file() else workspace(d)
+        feats = ws / "features"
+        for p in (feats, out):
+            p.mkdir(parents=True, exist_ok=True)
+        return [py, "main1.py", str(ws / "ref"), str(ws / "images"), str(feats), str(out)], PROJ / "part1"
+    ws = workspace2(d)
+    out.mkdir(parents=True, exist_ok=True)
+    return [py, "main2.py", str(ws / "ref"), str(ws / "images"), str(out)], part2_dir()
+
+
+def part2_dir():
+    """Folder holding main2.py: part2/ itself, or the first subfolder of part2/ that has one."""
+    found = sorted((PROJ / "part2").glob("*/main2.py"))
+    return PROJ / "part2" if (PROJ / "part2/main2.py").is_file() or not found else found[0].parent
+
+
+def workspace2(d):
+    """Give a prof Part 2 set (images_resized/*.png, depth/*.npy, intrinsics.json) the statement's layout:
+    ref/templatergb.jpg + ref/templatedepth.mat, images/<name>_NNNN.jpg + <name>_NNNN.mat {"depth", "K"}.
+    Frames in natural name order, the first one is the reference (it is also kept as frame 0000)."""
+    import json
+    ws = RUNS / "part2" / d.name
+    views = json.loads((d / "intrinsics.json").read_text())["views"]
+    views.sort(key=lambda v: natural(Path(v["image_resized"])))
+    imgs = ws / "images"
+    if imgs.is_dir() and len(list(imgs.glob("*.mat"))) == len(views):
+        return ws
+    import cv2
+    import numpy as np
+    from scipy.io import savemat
+    (ws / "ref").mkdir(parents=True, exist_ok=True)
+    imgs.mkdir(exist_ok=True)
+
+    def save(v, jpg, mat):
+        cv2.imwrite(str(jpg), cv2.imread(str(d / v["image_resized"])), [cv2.IMWRITE_JPEG_QUALITY, 95])
+        savemat(mat, {"depth": np.load(d / v["depth_npy"]).astype(np.float64),
+                      "K": np.array(v["intrinsic"], dtype=np.float64)})
+
+    save(views[0], ws / "ref/templatergb.jpg", ws / "ref/templatedepth.mat")
+    for i, v in enumerate(views):
+        save(v, imgs / f"{d.name}_{i:04d}.jpg", imgs / f"{d.name}_{i:04d}.mat")
+    print(f"workspace {ws} ({len(views)} frames, reference {Path(views[0]['image_resized']).name})")
+    return ws
+
+
+def choose(prompt, options, labels):
+    if len(options) == 1:
+        return options[0]
+    if shutil.which("fzf") and sys.stdin.isatty():
+        r = subprocess.run(["fzf", "--prompt", prompt + " > ", "--height", "40%", "--reverse"],
+                           input="\n".join(labels), stdout=subprocess.PIPE, text=True)
+        if r.returncode != 0:
+            sys.exit("cancelled")
+        return options[labels.index(r.stdout.rstrip("\n"))]
+    for i, label in enumerate(labels, 1):
+        print(f"{i:>4}  {label}")
+    while True:
+        a = input(f"{prompt} [1-{len(options)}]: ").strip()
+        if a.isdigit() and 1 <= int(a) <= len(options):
+            return options[int(a) - 1]
+
+
+def pick_dataset(part, query=None):
+    ds = find(part)
+    if not ds:
+        sys.exit(f"no Part {part} datasets found under: " + ", ".join(map(str, ROOTS[part])))
+    if query:
+        hits = [d for d in ds if label(d) == query] or [d for d in ds if query.lower() in label(d).lower()]
+        if not hits:
+            sys.exit(f'no Part {part} dataset matches "{query}" (try ./run list {part})')
+        ds = hits
+    return choose(f"Part {part} dataset", ds, [describe(part, d) for d in ds])
+
+
+DRY = False
+
+
+def run(part, d):
+    cmd, cwd = command(part, d)
+    if not (cwd / cmd[1]).is_file():
+        sys.exit(f"{cwd / cmd[1]} does not exist yet")
+    LAST.write_text(f"{part}\n{d}\n")
+    print(f"cd {cwd} && python3 " + " ".join(cmd[1:]), flush=True)
+    if DRY:
+        return
+    sys.exit(subprocess.run(cmd, cwd=cwd).returncode)
+
+
+def main(args):
+    if args[:1] in (["-h"], ["--help"]):
+        print(__doc__)
+    elif args[:1] == ["list"]:
+        for part in args[1:2] or ["1", "2"]:
+            print(f"Part {part}:")
+            for d in find(part):
+                print("  " + describe(part, d))
+    elif args[:1] == ["last"]:
+        if not LAST.is_file():
+            sys.exit("nothing run yet")
+        part, d = LAST.read_text().split("\n")[:2]
+        run(part, Path(d))
+    elif not args:
+        part = choose("part", ["1", "2"], ["1  homographies (RGB)", "2  3D registration (RGB-D)"])
+        run(part, pick_dataset(part))
+    elif args[0] in ROOTS:
+        run(args[0], pick_dataset(args[0], args[1] if len(args) > 1 else None))
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    DRY = "-n" in sys.argv
+    try:
+        main([a for a in sys.argv[1:] if a != "-n"])
+    except (KeyboardInterrupt, EOFError):
+        sys.exit(130)

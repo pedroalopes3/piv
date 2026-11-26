@@ -85,13 +85,13 @@ def homogrophy(matches):
             u, v = pixels_camera0[i][0], pixels_camera0[i][1]
             pixel_homogeneous = np.array([u, v, 1])
             pixel_normalized = T2D0 @ pixel_homogeneous
-            norm_matches_camera0.append(pixel_normalized[:2])  # Only take the first two coordinates
+            norm_matches_camera0.append(pixel_normalized[:2])  
 
         for i in range(len(pixels_camera1)):
             u, v = pixels_camera1[i][0], pixels_camera1[i][1]
             pixel_homogeneous = np.array([u, v, 1])
             pixel_normalized = T2D1 @ pixel_homogeneous
-            norm_matches_camera1.append(pixel_normalized[:2])  # Only take the first two coordinates
+            norm_matches_camera1.append(pixel_normalized[:2])  #
 
         # Construir matriz M (2*N x 9) com os matches normalizados  
         M = np.zeros((2 * len(norm_matches_camera0), 9))

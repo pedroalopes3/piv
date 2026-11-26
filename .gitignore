@@ -1,0 +1,33 @@
+# images
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.bmp
+*.tif
+*.tiff
+
+# videos
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+
+# data
+proj/data/
+*.mat
+*.asv
+*.csv
+*.npy
+*.npz
+*.pkl
+*.h5
+*.ply
+*.pcd
+
+# python cache
+__pycache__/
+.ruff_cache/
+.run_last
+runs/

@@ -3,6 +3,7 @@ import glob, os
 import numpy as np
 import scipy.io
 from scipy.io import loadmat, savemat
+import matplotlib.pyplot as plt
 
 def compute_Hc(path_to_refdir):
     refdir = pathlib.Path(path_to_refdir)
@@ -225,31 +226,166 @@ def homogrophy(matches_0, matches_1):
 
         return H
 
+def to_gray(img):
+    # any image from plt.imread -> float gray in [0, 1]
+    img = img.astype(float)
+    if img.max() > 1:
+        img = img / 255
+    return img if img.ndim == 2 else img[..., :3].mean(axis=2)
+
+
+def warp_to_ref(frame, H, shape, step=2):
+    # nearest-neighbour warp of a gray frame onto the reference grid (H: frame -> reference)
+    # every `step`-th reference pixel only, to stay fast; NaN where the frame has no pixel
+    v, u = np.mgrid[0:shape[0]:step, 0:shape[1]:step]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        src = project(np.linalg.inv(H), np.column_stack([u.ravel(), v.ravel()]).astype(float))
+    ok = np.isfinite(src).all(axis=1)
+    x = np.full(len(src), -1)
+    y = np.full(len(src), -1)
+    x[ok], y[ok] = np.round(src[ok, 0]).astype(int), np.round(src[ok, 1]).astype(int)
+    ok &= (x >= 0) & (x < frame.shape[1]) & (y >= 0) & (y < frame.shape[0])
+    out = np.full(len(src), np.nan)
+    out[ok] = frame[y[ok], x[ok]]
+    return out.reshape(u.shape)
+
+def show_matches(ref_path, frame_path, pts_ref, pts_frame, inliers, delay_s=5.0):
+    """Matched points on each image, side by side, no lines.
+    Each match gets the same colour in both images, picked from its position in the reference
+    (left->right = red, top->bottom = green), so correct matches form the same smooth colour
+    pattern in both pictures and a wrong match is a dot of the "wrong" colour.
+    Inliers = filled dots, outliers = small x."""
+    ref, frame = plt.imread(ref_path), plt.imread(frame_path)
+    colour = np.column_stack([pts_ref[:, 0] / ref.shape[1], pts_ref[:, 1] / ref.shape[0],
+                              np.full(len(pts_ref), 0.6)]).clip(0, 1)
+
+    fig = plt.figure("matches", figsize=(16, 5))   # same name = reuses the window
+    fig.clf()
+    axes = fig.subplots(1, 2)
+    for a, img, pts, name in ((axes[0], ref, pts_ref, "reference"),
+                              (axes[1], frame, pts_frame, pathlib.Path(frame_path).name)):
+        a.imshow(img)
+        a.scatter(pts[inliers, 0], pts[inliers, 1], c=colour[inliers], s=14, edgecolors="k", linewidths=0.3)
+        a.scatter(pts[~inliers, 0], pts[~inliers, 1], c=colour[~inliers], s=12, marker="x", linewidths=0.8)
+        a.set_title(name)
+        a.axis("off")
+    fig.suptitle(f"{inliers.sum()}/{len(inliers)} matches are inliers  (dot = inlier, x = outlier, same colour = same match)")
+    fig.tight_layout()
+    plt.pause(delay_s)
+
+
+## by amigo claudio - the full quality check (overlay, residuals, coverage, histogram); not called for now
+def show_match_quality(ref_path, frame_path, pts_ref, pts_frame, inliers, H, thresh=3.0,
+                       max_lines=80, grid=4, arrow_gain=20, delay_s=5.0):
+    """One window, four views that each answer a different question:
+    top          : WHICH matches were kept - a sample of inlier lines coloured by error, outliers as red x
+    bottom-left  : IS H RIGHT - frame warped onto the reference, red = reference, cyan = warped frame;
+                   aligned lines turn gray/white, a wrong H shows red/cyan double edges
+    bottom-middle: WHERE does H fit - residual arrows (x arrow_gain) on the reference, and how many of
+                   the grid x grid cells hold inliers (inliers bunched in one corner = H unreliable elsewhere)
+    bottom-right : HOW WELL - histogram of reprojection errors of all matches against the RANSAC threshold
+    """
+    ref, frame = to_gray(plt.imread(ref_path)), to_gray(plt.imread(frame_path))
+    has_H = H is not None and np.isfinite(H).all()
+    err = np.linalg.norm(project(H, pts_frame) - pts_ref, axis=1) if has_H and len(pts_frame) else np.zeros(len(pts_frame))
+    n_in, n = int(inliers.sum()), len(inliers)
+
+    fig = plt.figure("matches", figsize=(16, 9))   # same name = reuses the window
+    fig.clf()
+    ax = fig.subplot_mosaic([["pairs"] * 3, ["blend", "resid", "hist"]], height_ratios=[1.2, 1])
+
+    # 1. side by side, sampled inlier lines coloured by error, outliers as points only
+    offset = ref.shape[1]
+    canvas = np.full((max(ref.shape[0], frame.shape[0]), offset + frame.shape[1]), np.nan)
+    canvas[:ref.shape[0], :offset] = ref
+    canvas[:frame.shape[0], offset:] = frame
+    a = ax["pairs"]
+    a.imshow(canvas, cmap="gray", vmin=0, vmax=1)
+    idx = np.flatnonzero(inliers)
+    if len(idx) > max_lines:
+        idx = idx[np.linspace(0, len(idx) - 1, max_lines).astype(int)]
+    colours = plt.cm.viridis(np.clip(err[idx] / thresh, 0, 1))
+    for k, c in zip(idx, colours):
+        a.plot([pts_ref[k, 0], pts_frame[k, 0] + offset], [pts_ref[k, 1], pts_frame[k, 1]], color=c, lw=0.8)
+    a.scatter(pts_ref[~inliers, 0], pts_ref[~inliers, 1], c="red", marker="x", s=10, lw=0.8)
+    a.scatter(pts_frame[~inliers, 0] + offset, pts_frame[~inliers, 1], c="red", marker="x", s=10, lw=0.8)
+    a.set_title(f"{pathlib.Path(frame_path).name}: {n_in}/{n} inliers ({100 * n_in / max(n, 1):.0f} %)"
+                f" - showing {len(idx)} inlier lines (dark = small error), red x = outliers")
+    a.axis("off")
+
+    # 2. red/cyan overlay of the reference and the warped frame
+    a = ax["blend"]
+    if has_H:
+        warped = np.nan_to_num(warp_to_ref(frame, H, ref.shape), nan=0)
+        r = ref[::2, ::2]
+        a.imshow(np.dstack([r, warped, warped]))
+        a.set_title("overlay: red = reference, cyan = warped frame\ndouble edges = wrong H")
+    else:
+        a.text(0.5, 0.5, "no homography\n(too few inliers)", ha="center", va="center", transform=a.transAxes)
+    a.axis("off")
+
+    # 3. residual arrows and spatial coverage on the reference
+    a = ax["resid"]
+    a.imshow(ref, cmap="gray", vmin=0, vmax=1)
+    gh, gw = ref.shape[0] / grid, ref.shape[1] / grid
+    cells = set(zip((pts_ref[inliers, 1] // gh).astype(int), (pts_ref[inliers, 0] // gw).astype(int)))
+    for i in range(grid):
+        for j in range(grid):
+            if (i, j) not in cells:
+                a.add_patch(plt.Rectangle((j * gw, i * gh), gw, gh, color="red", alpha=0.15))
+    if has_H and n_in:
+        d = (project(H, pts_frame[inliers]) - pts_ref[inliers]) * arrow_gain
+        a.quiver(pts_ref[inliers, 0], pts_ref[inliers, 1], d[:, 0], d[:, 1], err[inliers],
+                 cmap="viridis", clim=(0, thresh), angles="xy", scale_units="xy", scale=1, width=0.004)
+    a.set_title(f"residuals x{arrow_gain}, coverage {len(cells)}/{grid * grid} cells\n(red cells = no inlier)")
+    a.axis("off")
+
+    # 4. error histogram
+    a = ax["hist"]
+    if has_H and n:
+        cap = 4 * thresh
+        a.hist(np.minimum(err[~inliers], cap), bins=40, range=(0, cap), color="red", alpha=0.6, label="outliers")
+        a.hist(err[inliers], bins=40, range=(0, cap), color="tab:green", alpha=0.8, label="inliers")
+        a.axvline(thresh, color="k", ls="--", lw=1, label=f"threshold {thresh:g} px")
+        a.set_xlabel(f"reprojection error [px] (values over {cap:g} piled at the end)")
+        a.legend(fontsize=8)
+        med = np.median(err[inliers]) if n_in else np.nan
+        a.set_title(f"median inlier error {med:.2f} px")
+    a.set_ylabel("matches")
+
+    fig.tight_layout()
+    plt.pause(delay_s)
+
 
 
 
 def part1(path_to_refdir, path_images_dir, path_feature_dir, path_output_dir):
 
+    SHOW_MATCHES = True
     out_dir = pathlib.Path(path_output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     files = [f for f in sorted(pathlib.Path(path_feature_dir).glob("*.mat")) if f.name != "templateimg.mat"]
     xy_ref, D_ref = load_features(pathlib.Path(path_feature_dir) / "templateimg.mat")
 
-    H_C = compute_Hc(path_to_refdir)
+    # H_C = compute_Hc(path_to_refdir)
     
     for i, f in enumerate(files):
 
         pts_frame, pts_ref = matching(path_feature_dir, i, xy_ref, D_ref)
         inliers = ransac(pts_frame, pts_ref)                       # outlier removal
         if inliers.sum() >= 15:
-            H = homogrophy(pts_frame[inliers], pts_ref[inliers])  
-            print("\nHomografia (H):\n", H) 
+            H = homogrophy(pts_frame[inliers], pts_ref[inliers])
+            print("\nHomografia (H):\n", H)
         else:
-            H = np.full((3, 3), np.nan)                                                 
+            H = np.full((3, 3), np.nan)
+        if SHOW_MATCHES:
+            show_matches(pathlib.Path(path_to_refdir) / "templateimg.jpg",
+                         pathlib.Path(path_images_dir) / f"{f.stem}.jpg",
+                         pts_ref, pts_frame, inliers)
         
-        Hc = H_C @ H
+        # Hc = H_C @ H
 
-        print("\nHomografia mapping court (Hc):\n", Hc)  
-        number = f.stem.split("_")[-1]
-        savemat(out_dir / f"homography_{number}.mat", {"H": H, "Hc": Hc})
+        # print("\nHomografia mapping court (Hc):\n", Hc)  
+        # number = f.stem.split("_")[-1]
+        # savemat(out_dir / f"homography_{number}.mat", {"H": H, "Hc": Hc})
