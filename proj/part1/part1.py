@@ -3,84 +3,40 @@ import glob, os
 import numpy as np
 import scipy.io
 from scipy.io import loadmat, savemat
+import re
 import matplotlib.pyplot as plt
 
-def compute_Hc(path_to_refdir):
-    refdir = pathlib.Path(path_to_refdir)
-    court = loadmat(refdir / "courtmodel.mat")
-    pts_court = court["pts"]                                  # (N, 2) metres
-    names = [str(n).strip() for n in np.ravel(court["names"])]
-    anchor_file = refdir / "anchor.mat"
-
-    if anchor_file.exists():
-        # already clicked before -> just load
-        pts_img = loadmat(anchor_file)["kps"]
-    else:
-        # click the points on the reference image
-        import matplotlib.pyplot as plt
-
-        img = plt.imread(refdir / "templateimg.jpg")
-        pts_img = np.full((len(pts_court), 2), np.nan)        # NaN = skipped
-
-        fig, (ax_img, ax_court) = plt.subplots(1, 2, figsize=(16, 6),
-                                               gridspec_kw={"width_ratios": [3, 1]})
-        ax_img.imshow(img)
-
-        for k in range(len(pts_court)):
-            ax_court.clear()
-            ax_court.scatter(pts_court[:, 0], pts_court[:, 1], c="gray")
-            ax_court.scatter(pts_court[k, 0], pts_court[k, 1], c="red", s=150)
-            ax_court.set_aspect("equal")
-            ax_court.invert_yaxis()
-            ax_court.set_title("click this point")
-            ax_img.set_title(f"{k}: {names[k]}   (Enter = skip)")
-            plt.draw()
-
-            click = plt.ginput(1, timeout=0)
-            if len(click) == 0:
-                continue
-            pts_img[k] = click[0]
-            ax_img.plot(click[0][0], click[0][1], "r+", markersize=12)
-            ax_img.text(click[0][0] + 5, click[0][1] - 5, str(k), color="yellow")
-
-        plt.close(fig)
-        savemat(anchor_file, {"kps": pts_img})
-
-    ok = ~np.isnan(pts_img[:, 0])
-    if ok.sum() < 4:
-        raise ValueError(f"Only {ok.sum()} points selected, need at least 4")
-
-    H_C = homogrophy(pts_img[ok], pts_court[ok])              # pixels -> metres
-    return H_C
+IMG_EXT = {".jpg", ".jpeg", ".png"}
 
 
+def list_images(folder):
+    # sort images by number
+    key = lambda p: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", p.name)]
+    return sorted((p for p in pathlib.Path(folder).iterdir() if p.suffix.lower() in IMG_EXT), key=key)
 
+
+def find_reference(refdir):
+    t = pathlib.Path(refdir) / "templateimg.jpg"
+    return t if t.exists() else list_images(refdir)[0]
 
 def load_features(mat_path):
-    kp = loadmat(mat_path)["kp"]    # (2+256, N)
-    xy = kp[:2].T                    # (N, 2)
-    D = kp[2:].T                     # (N, 256)
+    kp = loadmat(mat_path)["kp"]    # (2+128, N)
+    xy = kp[:2].T                    # (N, 2) coordinates
+    D = kp[2:].T                     # (N, 128) descriptors
     return xy, D
 
 def matching(path_feature_dir, index, xy_ref, D_ref):
-    # list all feature files, sorted by number
-    files = [f for f in sorted(glob.glob(os.path.join(path_feature_dir, "*.mat"))) if os.path.basename(f) != "templateimg.mat"]
-
-    # features of frame 'index'
-    xy, D = load_features(files[index])
+    xy, D = load_features(os.path.join(path_feature_dir, f"frame_{index + 1:04d}.mat"))
+    return match_features(xy, D, xy_ref, D_ref)
 
 
+def match_features(xy, D, xy_ref, D_ref):
+
+    if len(xy) < 2 or len(xy_ref) < 2:  # needs at least 2 points to match
+        return np.zeros((0, 2)), np.zeros((0, 2))
     min_sim=0.75
-    ratio=0.85
+    ratio=0.85  # best match must be clearly better than the second best
 
-    """
-    D1: (N1, 256) descriptors of the frame
-    D2: (N2, 256) descriptors of the reference
-    xy: (N1, 2) pixel coordinates of the frame
-    xy_ref: (N2, 2) pixel coordinates of the reference
-    min_sim: minimum similarity threshold (0-1)
-    ratio: ratio test threshold (0-1)
-    """
     # normalize each descriptor to length 1
     descriptor_frame = D / np.linalg.norm(D, axis=1, keepdims=True)
     descriptor_reference = D_ref / np.linalg.norm(D_ref, axis=1, keepdims=True)
@@ -359,33 +315,103 @@ def show_match_quality(ref_path, frame_path, pts_ref, pts_frame, inliers, H, thr
 
 
 
-def part1(path_to_refdir, path_images_dir, path_feature_dir, path_output_dir):
+def estimate(pts_frame, pts_ref, min_inliers):
+    """RANSAC + DLT on the inliers. Returns (H, n_inliers), H = None if it is not trustworthy."""
+    inliers = ransac(pts_frame, pts_ref)
+    n = int(inliers.sum())
+    if n < min_inliers:
+        return None, n, inliers
+    H = homogrophy(pts_frame[inliers], pts_ref[inliers])
+    # re-score with the final H and refit once on the enlarged inlier set
+    err = np.linalg.norm(project(H, pts_frame) - pts_ref, axis=1)
+    inliers = err < 3.0
+    if inliers.sum() >= n:
+        H = homogrophy(pts_frame[inliers], pts_ref[inliers])
+        n = int(inliers.sum())
+    if not plausible(H):
+        return None, n, inliers
+    return H, n, inliers
 
-    SHOW_MATCHES = True
+
+def plausible(H, max_scale=8.0):
+    # reject degenerate / mirrored / exploding homographies
+    if not np.isfinite(H).all():
+        return False
+    det = np.linalg.det(H[:2, :2])
+    return 1 / max_scale ** 2 < det < max_scale ** 2
+
+
+def part1(path_to_refdir, path_images_dir, path_feature_dir, path_output_dir, show=False):
+    """Hybrid tracking with keyframes (re-anchoring), not frame-to-frame chaining:
+
+    1. try the frame directly against the reference          -> H = H_direct        (no drift)
+    2. if that fails, match it to the current KEYFRAME k      -> H = H_k @ H_(i->k)
+       (a keyframe is a past frame whose H to the reference is known)
+    3. if that also fails, keep the last good H (frame without usable features: cut,
+       close-up, ...) and report it.
+    Every frame that succeeds becomes the new keyframe candidate, but a new keyframe is only
+    adopted when the current one stops working, so the chain grows by one link per
+    keyframe change, not per frame. Every direct success resets the chain to length 1.
+    show=True: matplotlib window with the matches of each frame (main1.py --show)
+    """
+    MIN_DIRECT = 30        # inliers to trust a direct match to the reference
+    MIN_KEY = 20           # inliers to trust a match to the keyframe
+
     out_dir = pathlib.Path(path_output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    feat = pathlib.Path(path_feature_dir)
 
-    files = [f for f in sorted(pathlib.Path(path_feature_dir).glob("*.mat")) if f.name != "templateimg.mat"]
-    xy_ref, D_ref = load_features(pathlib.Path(path_feature_dir) / "templateimg.mat")
+    images = list_images(path_images_dir)                     # frame i <-> frame_{i+1:04d}.mat
+    xy_ref, D_ref = load_features(feat / "templateimg.mat")
 
-    # H_C = compute_Hc(path_to_refdir)
-    
-    for i, f in enumerate(files):
+    key = None             # (xy, D, H_key->ref, chain length, image) of the current keyframe
+    last_ok = None         # (xy, D, H, chain) of the last frame that was estimated
+    H_last = np.eye(3)     # output when nothing works and nothing was found yet
+    log = []
 
-        pts_frame, pts_ref = matching(path_feature_dir, i, xy_ref, D_ref)
-        inliers = ransac(pts_frame, pts_ref)                       # outlier removal
-        if inliers.sum() >= 15:
-            H = homogrophy(pts_frame[inliers], pts_ref[inliers])
-            print("\nHomografia (H):\n", H)
+    for i in range(len(images)):
+        xy, D = load_features(feat / f"frame_{i + 1:04d}.mat")
+        pts_frame, pts_ref = match_features(xy, D, xy_ref, D_ref)
+        H, n, inliers = estimate(pts_frame, pts_ref, MIN_DIRECT)
+        status, chain = "direct", 0
+
+        if H is None and key is not None:
+            H, status, chain, n, pf, pr, inl = via_key(xy, D, key, MIN_KEY)
+            if H is None and last_ok is not None and last_ok[3] < 10 and last_ok is not key:
+                # current keyframe lost: promote the last good frame to keyframe and retry
+                key = last_ok
+                H, status, chain, n, pf, pr, inl = via_key(xy, D, key, MIN_KEY)
+            if H is not None:
+                pts_frame, pts_ref, inliers = pf, pr, inl
+
+        if H is None:
+            H, status = H_last, "hold" if last_ok is not None else "none"
         else:
-            H = np.full((3, 3), np.nan)
-        if SHOW_MATCHES:
-            show_matches(pathlib.Path(path_to_refdir) / "templateimg.jpg",
-                         pathlib.Path(path_images_dir) / f"{f.stem}.jpg",
-                         pts_ref, pts_frame, inliers)
-        
-        # Hc = H_C @ H
+            H_last = H
+            last_ok = (xy, D, H, chain, images[i])
+            if status == "direct" or key is None:
+                key = last_ok                                  # direct frames are the best keyframes
 
-        # print("\nHomografia mapping court (Hc):\n", Hc)  
-        # number = f.stem.split("_")[-1]
-        # savemat(out_dir / f"homography_{number}.mat", {"H": H, "Hc": Hc})
+        log.append(f"frame {i + 1:04d}  {images[i].name:<24} {status:<7} inliers={n:<5} chain={chain}")
+        print(log[-1])
+        if show:
+            show_matches(find_reference(path_to_refdir) if status != "key" else key[4],
+                         images[i], pts_ref, pts_frame, inliers)
+        savemat(out_dir / f"homography_{i + 1:04d}.mat", {"H": H})
+
+    (out_dir / "tracking_log.txt").write_text("\n".join(log) + "\n")
+    counts = {s: sum(f" {s} " in l for l in log) for s in ("direct", "key", "hold", "none")}
+    print("summary:", counts)
+
+
+def via_key(xy, D, key, min_inliers):
+    """Frame -> keyframe homography, composed with keyframe -> reference."""
+    pf, pk = match_features(xy, D, key[0], key[1])
+    H_ik, n, inl = estimate(pf, pk, min_inliers)
+    if H_ik is None:
+        return None, "key", 0, n, pf, pk, inl
+    H = key[2] @ H_ik
+    H = H / H[2, 2]
+    if not plausible(H):
+        return None, "key", 0, n, pf, pk, inl
+    return H, "key", key[3] + 1, n, pf, pk, inl

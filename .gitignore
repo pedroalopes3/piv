@@ -31,3 +31,5 @@ __pycache__/
 .ruff_cache/
 .run_last
 runs/
+proj/prof_DATASETS
+.vscode
